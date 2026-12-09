@@ -1,0 +1,91 @@
+# Project quality — Hafize owner-project autonomy CI
+#
+# Drop this file into a project repo at:
+#   .github/workflows/project-quality.yml
+#
+# Why: Hafize's autonomous merge gate refuses to merge a PR on a generic owner
+# project unless there is at least one completed, successful CI run for the PR's
+# head commit. This workflow produces that run, so Hafize can take the project
+# end to end (develop -> PR -> merge). It is stack-adaptive and needs no editing:
+#   * Node projects run their own typecheck / build / test scripts when present.
+#   * Repos without a package.json get a dependency-free structural check of
+#     every HTML and JSON file, so a truncated or malformed file fails the gate.
+#
+# It runs on pushes to main and to Hafize's own hafize/** working branches, on
+# pull requests to main, and on manual dispatch. Deploy stays the project's own
+# concern: keep (or add) your own push-to-main hosting workflow separately.
+
+name: Project quality
+
+on:
+  push:
+    branches: [main, 'hafize/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install, typecheck, build and test when scripts exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+            has(){ node -e "process.exit(((require('./package.json').scripts||{})['$1'])?0:1)"; }
+            if has typecheck; then npm run typecheck; fi
+            if has build; then npm run build; fi
+            if has test; then CI=1 npm test; fi
+          else
+            echo "No package.json; relying on the structural check below."
+          fi
+
+      - name: Structural check of HTML and JSON
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs"), path = require("path");
+            const skip = new Set(["node_modules", ".git", "dist", "build", ".next", "out", "coverage"]);
+            let bad = 0;
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name.startsWith(".") && entry.name !== ".") continue;
+                const p = path.join(dir, entry.name);
+                if (entry.isDirectory()) { if (!skip.has(entry.name)) walk(p); continue; }
+                if (/\.json$/i.test(entry.name)) {
+                  try { JSON.parse(fs.readFileSync(p, "utf8")); }
+                  catch (err) { console.error("Invalid JSON:", p, "-", err.message); bad++; }
+                }
+                if (/\.html?$/i.test(entry.name)) {
+                  const s = fs.readFileSync(p, "utf8");
+                  if (!/<html[\s>]/i.test(s) && !/<!doctype/i.test(s)) {
+                    console.error("HTML missing <html> / <!doctype>:", p); bad++;
+                  }
+                  const open = (s.match(/</g) || []).length, close = (s.match(/>/g) || []).length;
+                  if (Math.abs(open - close) > 5) {
+                    console.error("HTML looks truncated or unbalanced:", p); bad++;
+                  }
+                }
+              }
+            }
+            walk(".");
+            if (bad) { console.error(bad + " file(s) failed the structural check"); process.exit(1); }
+            console.log("Structural check passed");
+          '
